@@ -65,6 +65,10 @@ export
     ImaginaryMajoranaRotation,
     ImaginaryFermionicRotation
 
+include("lookupgates.jl")
+export
+    LookupGate
+
 include("gatelayers.jl")
 export
     GateLayer,

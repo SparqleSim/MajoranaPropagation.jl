@@ -74,18 +74,30 @@ end
 Propagation cache for a `MultiMajoranaSum`: the propagation cache of every zone, and one outbox per zone, itself a `MultiMajoranaSum`, in which a zone leaves the Majorana strings it creates for the zones that own them.
 It carries no auxiliary sum of its own, since every zone brings one.
 """
-struct MultiMajoranaPropagationCache{MS<:MultiMajoranaSum,ZC<:AbstractMajoranaPropagationCache} <: AbstractMajoranaPropagationCache
+struct MultiMajoranaPropagationCache{MS<:MultiMajoranaSum,ZC<:AbstractMajoranaPropagationCache,TS<:AbstractMajoranaSum} <: AbstractMajoranaPropagationCache
     msum::MS
     zonecaches::Vector{ZC}
     outboxes::Vector{MS}
+    # the boxes in which every zone leaves the strings that a `LookupGate` makes, one per cumulative string of the gate
+    branchboxes::Vector{Vector{TS}}
 
     # one cache and one box per zone, looked up by the index the zone map assigns
     function MultiMajoranaPropagationCache(msum::MS, zonecaches::Vector{ZC}, outboxes::Vector{MS}) where {MS<:MultiMajoranaSum,ZC<:AbstractMajoranaPropagationCache}
         if !(length(zonecaches) == length(outboxes) == nzones(msum))
             throw(ArgumentError("got $(length(zonecaches)) zone caches and $(length(outboxes)) outboxes for $(nzones(msum)) zones."))
         end
-        return new{MS,ZC}(msum, zonecaches, outboxes)
+        TS = eltype(zones(msum))
+        return new{MS,ZC,TS}(msum, zonecaches, outboxes, [TS[] for _ in zonecaches])
     end
+end
+
+# at least `n` boxes of the zone for the strings that a `LookupGate` makes, as they were left
+function _branchboxes!(prop_cache::MultiMajoranaPropagationCache, zone_id::Int, n::Int)
+    boxes = prop_cache.branchboxes[zone_id]
+    while length(boxes) < n
+        push!(boxes, emptylike(zones(prop_cache)[zone_id]))
+    end
+    return boxes
 end
 
 function MultiMajoranaPropagationCache(msum::MultiMajoranaSum)
