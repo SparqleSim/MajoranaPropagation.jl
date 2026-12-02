@@ -180,6 +180,7 @@ const spinful_gates = [(:nup, [2]), (:ndn, [1]), (:nupndn, [2]), (:hole, [3]), (
         vobs = VectorMajoranaSum(MajoranaSum(N, :nupndn, 10))
         by_rotations = propagate(circ, vobs, thetas; min_abs_coeff=1e-6, truncate_each_mr=false)
         @test length(by_rotations) > 16384
+        @test agreeclosely(by_rotations, propagate(torotationlayers(lookups), vobs; min_abs_coeff=1e-6))
         for b in (vobs, MultiMajoranaSum(vobs, 1), MultiMajoranaSum(vobs, 8)), thread in (true, false)
             @test agreeclosely(by_rotations, propagate(lookups, b; min_abs_coeff=1e-6, thread))
         end
@@ -239,13 +240,13 @@ const spinful_gates = [(:nup, [2]), (:ndn, [1]), (:nupndn, [2]), (:hole, [3]), (
         @test [gate isa GateLayer for gate in layered] == [gate isa GateLayer for gate in rotation_layers]
         @test count(gate -> gate isa GateLayer, layered) == 6
 
-        classplan(msum, layer) = MajoranaPropagation._classplan(layer, PropagationCache(msum), Float64[], nothing)
+        lookupplan(msum, layer) = MajoranaPropagation._lookupclassplan(layer, PropagationCache(msum), zeros(countparameters(layer)), nothing)
         for b in backends(obs)
-            @test all(!isnothing(classplan(b, gate)) for gate in layered if gate isa GateLayer)
+            @test all(all(lookupplan(b, gate).constant_columns) for gate in layered if gate isa GateLayer)
             for min_abs_coeff in (0.0, 1e-4), max_unpaired in (Inf, 2)
-                # in a class, a gate is its rotations, which truncate after the last of them
                 by_layers = propagate(layered, b; min_abs_coeff, max_unpaired)
-                @test termdict(by_layers) == termdict(propagate(rotation_layers, b, rotation_thetas; min_abs_coeff, max_unpaired, truncate_each_mr=false))
+                by_rotations = propagate(rotation_layers, b, rotation_thetas; min_abs_coeff, max_unpaired, truncate_each_mr=false)
+                @test maxdifference(by_layers, by_rotations) < 1e-12
                 by_gates = propagate(lookups, b; min_abs_coeff, max_unpaired)
                 @test min_abs_coeff > 0 ? agreeclosely(by_layers, by_gates) : maxdifference(by_layers, by_gates) < 1e-12
             end
@@ -263,6 +264,8 @@ const spinful_gates = [(:nup, [2]), (:ndn, [1]), (:nupndn, [2]), (:hole, [3]), (
         end
         mixed_layers, mixed_layer_thetas = torotationlayers(mixed, mixed_thetas)
         @test any(gate -> gate isa GateLayer && 0 < countparameters(gate) < length(gate.gates), mixed_layers)
+        mixed_layer = first(gate for gate in mixed_layers if gate isa GateLayer && 0 < countparameters(gate) < length(gate.gates))
+        @test isnothing(lookupplan(obs, mixed_layer))
         for b in backends(obs)
             @test agreeclosely(propagate(circ, b, thetas; min_abs_coeff=1e-5, truncate_each_mr=false),
                 propagate(mixed_layers, b, mixed_layer_thetas; min_abs_coeff=1e-5, truncate_each_mr=false))
@@ -273,9 +276,98 @@ const spinful_gates = [(:nup, [2]), (:ndn, [1]), (:nupndn, [2]), (:hole, [3]), (
         bonds = [bond(1), bond(3), bond(5)]
         @test MajoranaPropagation.PauliPropagation.commutes(bonds[1], bonds[2]) && !MajoranaPropagation.PauliPropagation.commutes(bond(1), bond(2))
         layer = only(torotationlayers(bonds))
-        @test layer isa GateLayer && isnothing(classplan(obs, layer))
+        @test layer isa GateLayer && !any(lookupplan(obs, layer).constant_columns)
         for b in backends(obs)
             @test agreeclosely(propagate(bonds, b; min_abs_coeff=1e-5), propagate([layer], b; min_abs_coeff=1e-5))
+        end
+    end
+
+    @testset "direct lookup classes" begin
+        rotation(i, j) = MajoranaRotation(MajoranaString(cld(j, 2), [i, j]))
+        lookupplan(msum, layer) = MajoranaPropagation._lookupclassplan(layer, PropagationCache(msum), Float64[], nothing)
+        identity_gate = LookupGate(MajoranaRotation(UInt8(0)), 0.3)
+        pairs = [rotation(1, 2), rotation(3, 4), rotation(5, 6)]
+
+        # Four contributions of magnitude 0.4 per source: two destinations interfere constructively, two cancel.
+        quartet = LookupGate(pairs[1:2], fill(pi / 4, 2))
+        quartet_layer = only(torotationlayers([identity_gate, quartet]))
+        pair_sum = MajoranaSum(3, false, Dict(UInt8(0x05) => 0.8, UInt8(0x06) => 0.8))
+        plan = lookupplan(pair_sum, quartet_layer)
+        @test count_ones(plan.pivots) == 2 && all(plan.constant_columns)
+        @test isnothing(lookupplan(wrapcoefficients(pair_sum, MajoranaFrequencyTracker), quartet_layer))
+        for b in backends(pair_sum)
+            evolved = propagate([quartet_layer], b; min_abs_coeff=0.5)
+            @test agreeclosely(evolved, propagate([quartet], b; min_abs_coeff=0.5))
+            @test length(evolved) == 2 && all(c -> abs(c) ≈ 0.8, coefficients(evolved))
+        end
+
+        # The custom predicate sees each merged output and sees survivors again at both identity gates.
+        filtered = deepcopy(pair_sum)
+        MajoranaPropagation.add!(filtered, UInt8(0x15), 0.8)
+        visits = Tuple{UInt8,Float64}[]
+        function recordandtruncate(ms, coeff)
+            push!(visits, (ms, coeff))
+            return abs(coeff) < 0.5
+        end
+        gates = [identity_gate, identity_gate, quartet]
+        kept = termdict(propagate(torotationlayers(gates), filtered; thread=false, min_abs_coeff=0.0, max_weight=2, customtruncfunc=recordandtruncate))
+        @test length(kept) == 2 && length(visits) == 8
+        @test all(((ms, _),) -> get_weight(ms) == 2, visits)
+        @test all(count(==((ms, coeff)), visits) == 3 for (ms, coeff) in kept)
+        @test count(((_, coeff),) -> abs(coeff) < 0.5, visits) == 2
+
+        # An inactive pair is an identity gate on a class and still truncates at its gate boundary.
+        split = LookupGate(first(pairs), pi / 4)
+        inactive = LookupGate(last(pairs), 0.27)
+        small = MajoranaSum(3, false, Dict(UInt8(1) => 0.45, UInt8(2) => 0.45))
+        for gates in ([split, inactive], [inactive, split])
+            by_gates = propagate(gates, small; min_abs_coeff=0.5)
+            @test length(by_gates) == (first(gates) === split ? 0 : 1)
+            @test termdict(propagate(torotationlayers(gates), small; min_abs_coeff=0.5)) == termdict(by_gates)
+        end
+
+        # The two source terms are in one class but have different syndromes against the 2,3 generator.
+        fused = LookupGate([first(pairs), rotation(2, 3)], [0.31, -0.47])
+        gates = [fused, inactive]
+        layer = only(torotationlayers(gates))
+        odd = MajoranaSum(3, false, Dict(UInt8(1) => 0.4+0.7im, UInt8(2) => -0.8+0.1im))
+        @test lookupplan(odd, layer).constant_columns == [false, true]
+        for b in backends(odd)
+            # A second pass exercises reuse of the class scratch with complex coefficients.
+            @test agreeclosely(propagate([layer, layer], b), propagate(repeat(gates, 2), b))
+        end
+
+        octet = LookupGate(pairs, fill(pi / 4, 3))
+        octet_layer = only(torotationlayers([octet, identity_gate]))
+        single = MajoranaSum(3, [1, 3, 5], false)
+        evolved = propagate([octet_layer], single)
+        @test count_ones(lookupplan(single, octet_layer).pivots) == 3
+        @test length(evolved) == 8 && all(c -> abs(c) ≈ inv(sqrt(8)), coefficients(evolved))
+        @test agreeclosely(evolved, propagate([octet], single))
+
+        # The table rounds the vanishing cosine/sine at these angles to exactly zero.
+        sign_gate = LookupGate(first(pairs), pi)
+        sign_layer = only(torotationlayers([sign_gate, identity_gate]))
+        input = MajoranaSum(3, false, Dict(UInt8(1) => 2.0, UInt8(4) => 3.0))
+        @test iszero(lookupplan(input, sign_layer).pivots)
+        swap = LookupGate(first(pairs), pi / 2)
+        swap_layer = only(torotationlayers([swap, identity_gate]))
+        for b in backends(input)
+            @test termdict(propagate([sign_layer], b; min_abs_coeff=0.0)) == Dict(UInt8(1) => -2.0, UInt8(4) => 3.0)
+            by_layer = termdict(propagate([swap_layer], b; min_abs_coeff=0.0))
+            @test iszero(by_layer[UInt8(1)]) && abs(by_layer[UInt8(2)]) == 2.0
+            @test by_layer == termdict(propagate([swap], b; min_abs_coeff=0.0))
+        end
+
+        # These odd terms differ at the 65th pivot and share all 64 lower pivot coordinates.
+        nf = 65
+        wide_gates = [LookupGate(rotation(2i-1, 2i), 0.37) for i in 1:nf]
+        wide_layer = only(torotationlayers(wide_gates))
+        wide = MajoranaSum(nf, false, Dict(MajoranaString(nf, [i]).gammas => c for (i, c) in ((1, 0.6), (129, 1.0), (130, -0.4))))
+        @test count_ones(lookupplan(wide, wide_layer).pivots) == 65
+        for b in backends(wide)
+            by_layer = propagate([wide_layer], b)
+            @test length(by_layer) == 4 && agreeclosely(by_layer, propagate(wide_gates, b))
         end
     end
 
