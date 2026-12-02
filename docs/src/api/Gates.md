@@ -16,6 +16,14 @@ Pages = ["src/imaginary_gates.jl"]
 Order = [:type, :function, :constant]
 ```
 
+## Lookup Gates
+
+```@autodocs
+Modules = [MajoranaPropagation]
+Pages = ["src/lookupgates.jl"]
+Order = [:type, :function, :constant]
+```
+
 ## Gate Layers
 
 ```@autodocs
