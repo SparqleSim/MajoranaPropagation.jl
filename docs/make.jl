@@ -78,6 +78,7 @@ makedocs(
             "Trotterized Time Evolution" => "examples/3_trotter_consistent.md",
             "1D Hubbard Model" => "examples/Hubbard_1d.md",
             "2D Hubbard Model" => "examples/Hubbard_2d.md",
+            "Two-pass Gaussian reference" => "examples/gaussian_reference.md",
             "Automatic Differentiation" => "examples/ad_example.md",
             "Imaginary-Time Evolution" => "examples/imaginary-time.md",
         ],

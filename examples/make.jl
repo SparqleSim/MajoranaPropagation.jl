@@ -28,6 +28,7 @@ included_notebooks = [
     "3_trotter_consistent.ipynb",
     "Hubbard_1d.ipynb",
     "Hubbard_2d.ipynb",
+    "gaussian_reference.ipynb",
     "ad_example.ipynb",
     "imaginary-time.ipynb",
 ]
