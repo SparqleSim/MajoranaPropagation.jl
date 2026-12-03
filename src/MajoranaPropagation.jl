@@ -84,6 +84,10 @@ export
     truncatemajoranaweight,
     truncate!
 
+include("gaussianreference.jl")
+include("wickpropagation.jl")
+export GaussianReference, gaussian_reference
+
 include("circuits.jl")
 export
     hubbard_circ_fermionic_sites,
