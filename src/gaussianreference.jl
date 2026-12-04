@@ -42,28 +42,41 @@ function _initialcovariance(input::AbstractMatrix{<:Real})
 end
 
 """
-    gaussian_reference(circuit, thetas, input)
+    gaussian_reference(circuit, thetas, input; thread=true)
 
 Build the forward Gaussian reference in circuit order from a `FockState` or a
 real covariance matrix `Γ[a,b] = i⟨γₐγᵦ⟩` for `a ≠ b`. Both pure and mixed
 Gaussian inputs are supported. Gates and their angles use the same convention
 as ordinary propagation. Each quadratic rotation is exact; each quartic
-rotation updates the covariance using the current two-point averages.
+rotation updates the covariance using the current two-point averages. With
+multiple Julia threads, the row and column updates within each gate run in parallel.
 """
-function gaussian_reference(circuit, thetas, input::Union{FockState,AbstractMatrix{<:Real}})
+function gaussian_reference(circuit, thetas, input::Union{FockState,AbstractMatrix{<:Real}}; thread::Bool=true)
     initial = _initialcovariance(input)
     TT = getinttype(size(initial, 1) ÷ 2)
     reference = GaussianReference(initial, copy(initial), _ReferenceStep{TT}[])
-    return PropagationBase._propagate!(_forwardgate!, circuit, reference, thetas)
+    run() = PropagationBase._propagate!(_forwardgate!, circuit, reference, thetas; thread)
+    return thread ? PropagationBase.withworkers(run) : run()
 end
 
-function _rotatecovariance!(covariance, indices, rotation)
-    @views covariance[indices, :] .= rotation * covariance[indices, :]
-    @views covariance[:, indices] .= covariance[:, indices] * transpose(rotation)
+function _rotatecovariance!(covariance, indices, rotation; thread::Bool=true)
+    n = size(covariance, 1)
+    workers = min(n, PropagationBase.maxtasks(thread))
+    # The left multiplication has independent columns. All must finish before
+    # the right multiplication, whose rows can then be updated independently.
+    stripe(i) = (fld((i - 1) * n, workers) + 1):fld(i * n, workers)
+    PropagationBase._eachtask(workers) do i
+        cols = stripe(i)
+        @views covariance[indices, cols] .= rotation * covariance[indices, cols]
+    end
+    PropagationBase._eachtask(workers) do i
+        rows = stripe(i)
+        @views covariance[rows, indices] .= covariance[rows, indices] * transpose(rotation)
+    end
     return covariance
 end
 
-function _forwardgate!(gate::MajoranaRotation, reference::GaussianReference{TT}, theta::Real) where {TT<:Integer}
+function _forwardgate!(gate::MajoranaRotation, reference::GaussianReference{TT}, theta::Real; thread::Bool) where {TT<:Integer}
     indices = _majoranaindices(gate.ms_int)
     isempty(indices) && return  # a multiple of the identity supplies only a phase
     last(indices) <= size(reference.covariance, 1) || throw(ArgumentError("gate acts outside the covariance matrix"))
@@ -84,27 +97,27 @@ function _forwardgate!(gate::MajoranaRotation, reference::GaussianReference{TT},
     else
         throw(ArgumentError("Gaussian-reference propagation requires quadratic or quartic Majorana rotations"))
     end
-    _rotatecovariance!(reference.covariance, indices, rotation)
+    _rotatecovariance!(reference.covariance, indices, rotation; thread)
     push!(reference.steps, _ReferenceStep(MajoranaRotation(TT(gate.ms_int)), angle, indices, rotation))
     return
 end
 
-function _forwardgate!(gate::FermionicRotation, reference::GaussianReference, theta)
+function _forwardgate!(gate::FermionicRotation, reference::GaussianReference, theta; thread::Bool)
     all(>(0), gate.sites) || throw(ArgumentError("fermionic sites must be positive"))
     rotations, coefficients, _ = getmajoranarotations(gate, maximum(gate.sites))
     # The native FermionicRotation applies its expansion in this order in the backward pass.
     for k in reverse(eachindex(rotations))
-        _forwardgate!(rotations[k], reference, 2 * coefficients[k] * theta)
+        _forwardgate!(rotations[k], reference, 2 * coefficients[k] * theta; thread)
     end
     return
 end
 
-function _forwardgate!(layer::GateLayer, reference::GaussianReference, params=())
+function _forwardgate!(layer::GateLayer, reference::GaussianReference, params=(); thread::Bool)
     PropagationBase._foreachgate(layer, params) do gate, args...
-        _forwardgate!(gate, reference, args...)
+        _forwardgate!(gate, reference, args...; thread)
     end
     return
 end
 
-_forwardgate!(gate::FrozenGate, reference::GaussianReference) = _forwardgate!(gate.gate, reference, gate.parameter)
-_forwardgate!(gate, ::GaussianReference, args...) = throw(ArgumentError("unsupported Gaussian-reference gate $(typeof(gate))"))
+_forwardgate!(gate::FrozenGate, reference::GaussianReference; thread::Bool) = _forwardgate!(gate.gate, reference, gate.parameter; thread)
+_forwardgate!(gate, ::GaussianReference, args...; thread::Bool) = throw(ArgumentError("unsupported Gaussian-reference gate $(typeof(gate))"))

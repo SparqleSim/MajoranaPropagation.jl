@@ -92,3 +92,56 @@ end
         @test get(storage(propagate(reference, observable)), 0, 0.0) ≈ exact atol=2e-13
     end
 end
+
+@testset "Threaded single-observable propagation" begin
+    # More strings than the zone backend's threading threshold. Include odd
+    # strings, complex coefficients and contractions between different zones.
+    nf = 6
+    observable = MajoranaSum(ComplexF64, nf, false)
+    TT = keytype(storage(observable))
+    for mask in 0:(2^(2nf) - 1)
+        add!(observable, TT(mask), complex(sin(mask + 1), cos(3mask + 1)))
+    end
+    gamma = [0.025 * sin(i - j) for i in 1:2nf, j in 1:2nf]
+    gates = [MajoranaRotation(MajoranaString(nf, ids)) for ids in
+             ([1, 7], [2, 4, 8, 11], [3, 12], [1, 5, 7, 10])]
+    angles = [0.2, 0.47, -0.8, -0.31]
+    vector = VectorMajoranaSum(observable)
+    # The same mask can occur more than once in a vector input.
+    push!(vector, TT(73), 2.0im)
+    push!(vector, TT(73), -2.0im)
+    original_terms, original_coeffs = copy.(storage(vector))
+    serial = gaussian_reference(gates, angles, gamma; thread=false)
+    parallel = gaussian_reference(gates, angles, gamma; thread=true)
+    @test parallel.covariance ≈ serial.covariance atol=1e-14
+    for cap in (0, 191, typemax(Int))
+        expected = propagate(serial, observable; max_weight=7, min_abs_coeff=0.02, max_terms=cap, thread=false)
+        actual = propagate(parallel, observable; max_weight=7, min_abs_coeff=0.02, max_terms=cap, thread=true)
+        @test actual isa MajoranaSum
+        @test keys(storage(actual)) == keys(storage(expected))
+        @test all(k -> isapprox(storage(actual)[k], storage(expected)[k]; atol=1e-12), keys(storage(expected)))
+        @test length(actual) <= cap
+        for thread in (false, true)
+            result = propagate(parallel, vector; max_weight=7, min_abs_coeff=0.02, max_terms=cap,
+                               thread, output_type=VectorMajoranaSum)
+            @test result isa VectorMajoranaSum
+            @test allunique(terms(result))
+            converted = storage(MajoranaSum(result))
+            @test keys(converted) == keys(storage(expected))
+            @test all(k -> isapprox(converted[k], storage(expected)[k]; atol=1e-12), keys(storage(expected)))
+        end
+    end
+
+    @test storage(vector) == (original_terms, original_coeffs)
+
+    # All scores tie. The global budget keeps the lowest masks across every zone.
+    tied = MajoranaSum(Float64, nf, false)
+    for mask in 0:2047
+        add!(tied, TT(mask), 1.0)
+    end
+    ref = gaussian_reference(MajoranaRotation[], Float64[], zeros(2nf, 2nf))
+    kept = propagate(ref, tied; max_terms=1100, thread=true)
+    @test Set(terms(kept)) == Set(TT.(0:1099))
+    vector_kept = propagate(ref, tied; max_terms=1100, output_type=VectorMajoranaSum)
+    @test Set(terms(vector_kept)) == Set(terms(kept))
+end
